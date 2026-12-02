@@ -1,0 +1,298 @@
+#include <SPI.h>
+#include <MFRC522.h>
+#include <Wire.h> 
+#include <LiquidCrystal_I2C.h>
+#include <SD.h>
+#include <Servo.h>
+#include <ThreeWire.h>  
+#include <RtcDS1302.h>
+
+// Pines del lector RFID (Bus SPI compartido: 11, 12, 13)
+#define RST_PIN     9
+#define SS_PIN      10
+
+// Pin CS del módulo MicroSD (Bus SPI compartido: 11, 12, 13)
+#define PIN_SPI_CS  4
+
+// Pin del Servomotor
+#define SERVO_PIN   3
+
+// Pines del módulo RTC DS1302 (CLK=6, DAT=7, RST=8)
+#define RTC_CLK_PIN 6
+#define RTC_DAT_PIN 7
+#define RTC_RST_PIN 8
+
+// Ángulos de la puerta
+#define ANGULO_CERRADO 0
+#define ANGULO_ABIERTO 90
+
+MFRC522 mfrc522(SS_PIN, RST_PIN);
+LiquidCrystal_I2C lcd(0x27, 16, 2); // Cambia a 0x3F si tu LCD usa esa dirección
+File myFile;
+Servo puertaServo;
+
+// Objetos del RTC DS1302
+ThreeWire myWire(RTC_DAT_PIN, RTC_CLK_PIN, RTC_RST_PIN); // IO, SCLK, CE
+RtcDS1302<ThreeWire> Rtc(myWire);
+
+void setup() {
+  Serial.begin(9600);
+  Serial.print("Hola");
+  // 1. Inicializar Servomotor en posición cerrada
+  puertaServo.attach(SERVO_PIN);
+  puertaServo.write(ANGULO_CERRADO);
+
+  // 2. Inicializar LCD
+  lcd.init();
+  delay(100);
+  lcd.backlight();
+  lcd.setCursor(0, 0);
+  lcd.print("Iniciando...");
+
+  // 3. Inicializar RTC DS1302
+  Rtc.Begin();
+  RtcDateTime compilado = RtcDateTime(__DATE__, __TIME__); // Toma la fecha/hora de tu PC al compilar
+
+  if (!Rtc.IsDateTimeValid()) {
+    Serial.println(F("RTC sin hora valida. Configurando fecha/hora de compilacion..."));
+    Rtc.SetDateTime(compilado);
+  }
+  if (Rtc.GetIsWriteProtected()) {
+    Rtc.SetIsWriteProtected(false);
+  }
+  if (!Rtc.GetIsRunning()) {
+    Serial.println(F("Iniciando reloj del RTC..."));
+    Rtc.SetIsRunning(true);
+  }
+  // Si el RTC tiene una fecha anterior a la de compilación, la actualiza automáticamente
+  RtcDateTime ahora = Rtc.GetDateTime();
+  if (ahora < compilado) {
+    Rtc.SetDateTime(compilado);
+  }
+
+  // 4. Desactivar ambos dispositivos SPI antes de iniciar el bus
+  pinMode(SS_PIN, OUTPUT);
+  digitalWrite(SS_PIN, HIGH);
+  pinMode(PIN_SPI_CS, OUTPUT);
+  digitalWrite(PIN_SPI_CS, HIGH);
+
+  SPI.begin();
+
+  // 5. Inicializar MicroSD en pin CS = 4
+  if (!SD.begin(PIN_SPI_CS)) {
+    Serial.println(F("ERROR: Tarjeta SD no detectada."));
+    lcd.setCursor(0, 1);
+    lcd.print("Error tarjeta SD");
+    while (1); 
+  }
+
+  Serial.println(F("MicroSD inicializada correctamente."));
+
+  // Crear archivo de usuarios autorizados si no existe
+  if (!SD.exists("usuarios.txt")) {
+    myFile = SD.open("usuarios.txt", FILE_WRITE);
+    if (myFile) {
+      myFile.close();
+      Serial.println(F("Archivo usuarios.txt creado (sin tarjetas registradas)."));
+    }
+  }
+
+  // Crear archivo de historial si no existe
+  if (!SD.exists("registro.txt")) {
+    myFile = SD.open("registro.txt", FILE_WRITE);
+    if (myFile) {
+      myFile.println("=== HISTORIAL DE ACCESOS ===");
+      myFile.close();
+    }
+  }
+
+  // 6. Inicializar lector RFID
+  mfrc522.PCD_Init();
+  
+  mostrarMensajeInicial();
+  Serial.println(F("Sistema listo. Acerque una tarjeta..."));
+}
+
+void loop() {
+  if (!mfrc522.PICC_IsNewCardPresent()) return;
+  if (!mfrc522.PICC_ReadCardSerial()) return;
+
+  String uidLeido = obtenerUIDString();
+  String fechaHoraActual = obtenerFechaHoraString();
+  
+  // Liberamos el lector RFID antes de operar con la SD
+  mfrc522.PICC_HaltA();
+  mfrc522.PCD_StopCrypto1();
+
+  Serial.print(F("\n["));
+  Serial.print(fechaHoraActual);
+  Serial.print(F("] Tarjeta detectada -> UID: "));
+  Serial.println(uidLeido);
+
+  if (tarjetaRegistrada(uidLeido)) {
+    Serial.println(F("Estado: ACCESO PERMITIDO (Tarjeta registrada en SD)"));
+    
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("Acceso permitido");
+    lcd.setCursor(0, 1);
+    lcd.print("Abriendo puerta");
+
+    guardarHistorial(fechaHoraActual, uidLeido, "PERMITIDO");
+    abrirYCerrarPuerta();
+  } 
+  else {
+    Serial.println(F("Estado: TARJETA NO REGISTRADA."));
+    Serial.println(F("Desea registrar esta tarjeta? Envie 'S' para Si o 'N' para No (esperando 15s)...")); //comentar desde acá
+
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("Tarjeta nueva");
+    lcd.setCursor(0, 1);
+    lcd.print("Registrar? [S/N]");
+
+    char respuesta = esperarRespuestaSerial(15000);
+
+    if (respuesta == 'S' || respuesta == 's') {
+      if (registrarTarjetaEnSD(uidLeido)) {
+        Serial.println(F("-> Tarjeta REGISTRADA exitosamente en usuarios.txt"));
+        lcd.clear();
+        lcd.setCursor(0, 0);
+        lcd.print("Tarjeta guardada");
+        lcd.setCursor(0, 1);
+        lcd.print("Abriendo puerta");
+        
+        guardarHistorial(fechaHoraActual, uidLeido, "REGISTRADA Y PERMITIDA");
+        abrirYCerrarPuerta();
+      } else {
+        Serial.println(F("-> Error al guardar en SD."));
+        lcd.clear();
+        lcd.setCursor(0, 0);
+        lcd.print("Error al guardar");
+        delay(2000);
+      }
+    } 
+    else {
+      Serial.println(F("-> Registro cancelado o tiempo agotado. ACCESO DENEGADO."));
+      lcd.clear();
+      lcd.setCursor(0, 0);
+      lcd.print("Acceso denegado");
+      lcd.setCursor(0, 1);
+      lcd.print("No registrada");
+      guardarHistorial(fechaHoraActual, uidLeido, "DENEGADO");
+      delay(2000);
+    }//comentar hasta acá
+  }
+
+  mostrarMensajeInicial();
+}
+
+// Devuelve la fecha y hora formateada como "DD/MM/AAAA HH:MM:SS"
+String obtenerFechaHoraString() {
+  RtcDateTime dt = Rtc.GetDateTime();
+  char buffer[20];
+  snprintf(buffer, sizeof(buffer), "%02u/%02u/%04u %02u:%02u:%02u",
+           dt.Day(), dt.Month(), dt.Year(),
+           dt.Hour(), dt.Minute(), dt.Second());
+  return String(buffer);
+}
+
+void abrirYCerrarPuerta() {
+  puertaServo.write(ANGULO_ABIERTO);
+  delay(3000);
+  
+  lcd.setCursor(0, 1);
+  lcd.print("Cerrando puerta ");
+  puertaServo.write(ANGULO_CERRADO);
+  delay(800);
+}
+
+String obtenerUIDString() {
+  String uid = "";
+  for (byte i = 0; i < mfrc522.uid.size; i++) {
+    if (mfrc522.uid.uidByte[i] < 0x10) {
+      uid += "0";
+    }
+    uid += String(mfrc522.uid.uidByte[i], HEX);
+    if (i < mfrc522.uid.size - 1) {
+      uid += " ";
+    }
+  }
+  uid.toUpperCase();
+  return uid;
+}
+
+bool tarjetaRegistrada(String uidBuscado) {
+  digitalWrite(SS_PIN, HIGH);
+  myFile = SD.open("usuarios.txt", FILE_READ);
+  
+  if (!myFile) {
+    Serial.println(F("Error al abrir usuarios.txt para lectura."));
+    return false;
+  }
+
+  bool encontrada = false;
+  while (myFile.available()) {
+    String linea = myFile.readStringUntil('\n');
+    linea.trim();
+    if (linea.equalsIgnoreCase(uidBuscado)) {
+      encontrada = true;
+      break;
+    }
+  }
+  
+  myFile.close();
+  return encontrada;
+}
+
+bool registrarTarjetaEnSD(String nuevoUID) {
+  digitalWrite(SS_PIN, HIGH);
+  myFile = SD.open("usuarios.txt", FILE_WRITE);
+  
+  if (myFile) {
+    myFile.println(nuevoUID);
+    myFile.close();
+    return true;
+  }
+  return false;
+}
+
+// Guarda cada evento con fecha y hora real en registro.txt
+void guardarHistorial(String fechaHora, String uid, String estado) {
+  digitalWrite(SS_PIN, HIGH);
+  myFile = SD.open("registro.txt", FILE_WRITE);
+  
+  if (myFile) {
+    myFile.print(fechaHora);
+    myFile.print(" | UID: ");
+    myFile.print(uid);
+    myFile.print(" | ");
+    myFile.println(estado);
+    myFile.close();
+  }
+}
+
+char esperarRespuestaSerial(unsigned long tiempoMaxMs) {
+  while (Serial.available() > 0) {
+    Serial.read();
+  }
+
+  unsigned long inicio = millis();
+  while (millis() - inicio < tiempoMaxMs) {
+    if (Serial.available() > 0) {
+      char c = Serial.read();
+      if (c == 'S' || c == 's' || c == 'N' || c == 'n') {
+        return c;
+      }
+    }
+  }
+  return 'N';
+}
+
+void mostrarMensajeInicial() {
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Control Acceso");
+  lcd.setCursor(0, 1);
+  lcd.print("Acerque tarjeta");
+}
